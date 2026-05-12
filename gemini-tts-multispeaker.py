@@ -30,16 +30,58 @@ Input file format (see `_input/input_sample.md`):
 """
 
 import argparse
+import itertools
 import mimetypes
 import os
 import re
 import struct
 import sys
+import threading
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+
+
+class Spinner:
+    """A minimal, thread-based terminal spinner shown during long operations."""
+
+    FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+    def __init__(self, message: str, interval: float = 0.1):
+        self.message = message
+        self.interval = interval
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._enabled = sys.stdout.isatty()
+
+    def __enter__(self) -> "Spinner":
+        if self._enabled:
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._spin, daemon=True)
+            self._thread.start()
+        else:
+            print(self.message + " ...", flush=True)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._enabled:
+            self._stop_event.set()
+            if self._thread is not None:
+                self._thread.join()
+            # Clear the spinner line.
+            sys.stdout.write("\r" + " " * (len(self.message) + 4) + "\r")
+            sys.stdout.flush()
+
+    def _spin(self) -> None:
+        for frame in itertools.cycle(self.FRAMES):
+            if self._stop_event.is_set():
+                break
+            sys.stdout.write(f"\r{frame} {self.message}")
+            sys.stdout.flush()
+            time.sleep(self.interval)
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -49,7 +91,6 @@ OUTPUT_DIR = SCRIPT_DIR / "_output"
 
 def save_binary_file(file_path: Path, data: bytes) -> None:
     file_path.write_bytes(data)
-    print(f"File saved to: {file_path}")
 
 
 def parse_input_file(input_path: Path) -> dict:
@@ -66,6 +107,17 @@ def parse_input_file(input_path: Path) -> dict:
     text = content[prompt_match.end():].lstrip("\r\n").rstrip()
     if not text:
         raise ValueError("'# Prompt' section is empty.")
+
+    # Strip fenced code blocks (```...```) from the prompt text. These are
+    # treated as annotations / production notes (used in the Transcript) and
+    # are NOT spoken by the TTS model.
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    # Collapse runs of blank lines that result from the removal.
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not text:
+        raise ValueError(
+            "Prompt section is empty after stripping fenced code blocks."
+        )
 
     # Collect top-level (`# ...`) sections from the metadata portion.
     # Sub-headings like `## Scene` are not matched because of the `\s+`
@@ -139,6 +191,12 @@ def generate(input_filename: str) -> None:
 
     cfg = parse_input_file(input_path)
     base_name = input_path.stem
+    print(f"[1/5] 入力データの読み込みが完了しました: {input_path.name}")
+    print(
+        f"      model={cfg['model']}, "
+        f"Speaker 1={cfg['speaker1_voice']}, "
+        f"Speaker 2={cfg['speaker2_voice']}"
+    )
 
     client = genai.Client(api_key=api_key)
 
@@ -175,28 +233,39 @@ def generate(input_filename: str) -> None:
         ),
     )
 
+    print("[2/5] Gemini TTS APIを呼び出しました")
+
     # Stream and concatenate audio chunks so we produce one WAV per run.
     audio_chunks: list[bytes] = []
     mime_type: str | None = None
 
-    for chunk in client.models.generate_content_stream(
-        model=cfg["model"],
-        contents=contents,
-        config=generate_content_config,
-    ):
-        if chunk.parts is None:
-            continue
-        part = chunk.parts[0]
-        if part.inline_data and part.inline_data.data:
-            audio_chunks.append(part.inline_data.data)
-            if mime_type is None:
-                mime_type = part.inline_data.mime_type
-        else:
-            if text := chunk.text:
-                print(text)
+    with Spinner("[3/5] TTS処理中"):
+        for chunk in client.models.generate_content_stream(
+            model=cfg["model"],
+            contents=contents,
+            config=generate_content_config,
+        ):
+            if chunk.parts is None:
+                continue
+            part = chunk.parts[0]
+            if part.inline_data and part.inline_data.data:
+                audio_chunks.append(part.inline_data.data)
+                if mime_type is None:
+                    mime_type = part.inline_data.mime_type
+            else:
+                if text := chunk.text:
+                    # Print on a fresh line so the spinner is not mangled.
+                    sys.stdout.write("\r" + " " * 40 + "\r")
+                    print(text)
 
     if not audio_chunks:
         raise RuntimeError("No audio data was returned from the API.")
+
+    total_bytes = sum(len(c) for c in audio_chunks)
+    print(
+        f"[4/5] APIからのデータ受信が正常に完了しました "
+        f"({len(audio_chunks)} chunks / {total_bytes:,} bytes)"
+    )
 
     data_buffer = b"".join(audio_chunks)
     file_extension = mimetypes.guess_extension(mime_type or "")
@@ -206,6 +275,7 @@ def generate(input_filename: str) -> None:
 
     output_path = resolve_output_path(base_name)
     save_binary_file(output_path, data_buffer)
+    print(f"[5/5] WAVファイルの作成が正常に完了しました: {output_path}")
 
 
 def convert_to_wav(audio_data: bytes, mime_type: str) -> bytes:

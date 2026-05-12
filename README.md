@@ -56,9 +56,23 @@ uv run gemini-tts-multispeaker.py input_sample.md
    - `# Model` セクションの本文 → TTS モデル名
    - `# Voice Name` (または `# Voice Type`) セクションの `For Speaker 1:` / `For Speaker 2:` 行 → 各スピーカーの voice_name
    - `# Prompt` 行以降ファイル末尾までの本文 → API に渡す `text`
+   - **本文中の ` ``` ` で囲まれたフェンス付きコードブロックは注釈とみなして除去し、TTS には渡しません。**
 4. **Gemini API の呼び出し** — `google.genai` クライアントで `generate_content_stream` を実行します。`MultiSpeakerVoiceConfig` に Speaker 1 / Speaker 2 の `PrebuiltVoiceConfig` を設定し、`response_modalities=["audio"]` で音声を要求します。
 5. **音声データの組み立て** — ストリーミングで返ってくる音声チャンクをすべて連結します。MIME 型から拡張子が判定できない場合は、PCM データに WAV ヘッダーを付与して WAV 化します。
 6. **保存** — `_output/<入力ファイルのボディ名>.wav` に書き出します。同名ファイルが存在する場合は上書きせず、`_1`, `_2`, … と追番を付けて保存します。
+
+### 進捗表示
+
+実行中は次の 5 ステップに分けて進捗を表示します。`[3/5]` の TTS 処理中はスピナーがアニメーションします。
+
+```
+[1/5] 入力データの読み込みが完了しました: input_sample.md
+      model=gemini-3.1-flash-tts-preview, Speaker 1=Fenrir, Speaker 2=Puck
+[2/5] Gemini TTS APIを呼び出しました
+⠹ [3/5] TTS処理中          ← 処理中はスピナーがアニメーション
+[4/5] APIからのデータ受信が正常に完了しました (12 chunks / 384,044 bytes)
+[5/5] WAVファイルの作成が正常に完了しました: _output/input_sample.wav
+```
 
 ## 入力ファイルの記述方法
 
@@ -79,6 +93,20 @@ For Speaker 2: <Speaker 2 の voice_name>
 - **`# Model`**: 使用する TTS モデル名 (例: `gemini-3.1-flash-tts-preview`) を 1 行で記述します。
 - **`# Voice Name`**: 互換のため `# Voice Type` でも認識します。`For Speaker 1: <voice>` / `For Speaker 2: <voice>` の 2 行を記述します (例: `Fenrir`, `Puck`)。
 - **`# Prompt`**: この見出し行より後ろの内容がすべて API に渡されます。`# Audio Profile`, `# Director's note`, `## Scene`, `## Transcript` といった指示・台本などを自由に記述できます。台本中の話者は `Speaker 1:` / `Speaker 2:` で示してください。
+
+### コードブロックによる注釈
+
+`# Prompt` 配下 (`## Transcript:` を含む) に書いた ` ``` ` で囲まれたコードブロックは **注釈** として扱われ、TTS には渡されません。台本上のメモ・ト書き・収録メモなどを残したい場合に活用できます。
+
+````markdown
+## Transcript:
+Speaker 1: [shouting] Halt, traveler!
+```
+ここは収録ディレクター向けのメモ。
+TTS には読み上げられません。
+```
+Speaker 2: [determination] I carry a message for the elder.
+````
 
 サンプル: [`_input/input_sample.md`](_input/input_sample.md)
 
